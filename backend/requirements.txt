@@ -1,0 +1,12 @@
+flask
+flask-cors
+flask-jwt-extended
+pymongo
+dnspython
+python-dotenv
+chromadb
+sentence_transformers
+langchain
+langchain_community
+flask_pymongo
+PyMuPDF

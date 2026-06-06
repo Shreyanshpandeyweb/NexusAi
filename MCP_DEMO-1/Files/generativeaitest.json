@@ -1,0 +1,22 @@
+{
+  "name": "Generative AI Test",
+  "description": "Testing the capabilities of generative AI models.",
+  "realms": [
+    {
+      "id": "oc1",
+      "label": "Text Generation"
+    },
+    {
+      "id": "oc4",
+      "label": "Image Creation"
+    },
+    {
+      "id": "oc2",
+      "label": "Conversational Dialogue"
+    },
+    {
+      "id": "oc5",
+      "label": "Audio Generation"
+    }
+  ]
+}
