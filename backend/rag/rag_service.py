@@ -1,59 +1,76 @@
-import requests
-import json
-import chromadb
-from chromadb.config import Settings
-
-# backend/rag/routes.py
+import os
+from openai import OpenAI
+from pinecone import Pinecone
 from flask import Blueprint, request, jsonify, current_app
-from rag.pdf_utils import extract_text_from_pdf_bytes
 
-# from rag.rag_service import  query_kb
-import io
-from datetime import datetime
-from db import mongo  # ✅ using your centralized Mongo connection
+# Initialize OpenAI Client
+openai_client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
 
-# Initialize Chroma client (persistent vector DB)
-client = chromadb.PersistentClient(path="./db/chroma")
+# Initialize Pinecone Client
+pc = Pinecone(api_key=os.environ.get("PINECONE_API_KEY"))
+INDEX_NAME = "nexusai"
+
+def ensure_pinecone_index():
+    from pinecone import ServerlessSpec
+    if INDEX_NAME not in pc.list_indexes().names():
+        pc.create_index(
+            name=INDEX_NAME,
+            dimension=1536, # OpenAI text-embedding-3-small dimension
+            metric="cosine",
+            spec=ServerlessSpec(
+                cloud="aws",
+                region="us-east-1"
+            )
+        )
+    return pc.Index(INDEX_NAME)
 
 
-def query_local_ollama(prompt, model="llama3.2:latest"):
+def get_embedding(text):
+    response = openai_client.embeddings.create(
+        input=text,
+        model="text-embedding-3-small"
+    )
+    return response.data[0].embedding
+
+
+def query_openai(prompt, model="gpt-4o-mini"):
     """
-    Send a query to the local Ollama instance and return the response text.
+    Send a query to OpenAI.
     """
-    url = "http://localhost:11434/api/generate"
-    headers = {"Content-Type": "application/json"}
-    payload = {"model": model, "prompt": prompt, "stream": False}
-
     try:
-        response = requests.post(url, headers=headers, data=json.dumps(payload))
-        response.raise_for_status()
-        data = response.json()
-        return data.get("response", "")
-    except requests.exceptions.RequestException as e:
-        print(f"❌ Ollama request failed: {e}")
-        return "Error communicating with local Ollama instance."
+        response = openai_client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": "You are a helpful Retrieval-Augmented Generation assistant."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.3
+        )
+        return response.choices[0].message.content
+    except Exception as e:
+        print(f"❌ OpenAI request failed: {e}")
+        return "Error communicating with OpenAI."
 
 
 def query_kb(kb_name, query, top_k=10):
     """
-    1. Retrieve top relevant chunks using vector similarity.
+    1. Retrieve top relevant chunks using Pinecone vector similarity.
     2. Build context prompt.
-    3. Ask LLM (local Ollama) and return answer.
-    4. Include metadata for citations.
+    3. Ask LLM (OpenAI) and return answer.
     """
-    collection = client.get_collection(kb_name)
+    index = ensure_pinecone_index()
+    query_vector = get_embedding(query)
 
-    results = collection.query(
-        query_texts=[query],
-        n_results=top_k,
-        include=["documents", "metadatas", "distances"],
+    results = index.query(
+        namespace=kb_name,
+        vector=query_vector,
+        top_k=top_k,
+        include_metadata=True
     )
 
-    docs = results["documents"][0] if results["documents"] else []
-    metadatas = results["metadatas"][0] if results["metadatas"] else []
-    distances = results["distances"][0] if results["distances"] else []
+    matches = results.get("matches", [])
 
-    if not docs:
+    if not matches:
         return {
             "query": query,
             "matches": [],
@@ -61,6 +78,8 @@ def query_kb(kb_name, query, top_k=10):
             "answer": "I'm sorry, but I don’t have any relevant information in the knowledge base to answer that.",
         }
 
+    # Extract text from matches
+    docs = [match["metadata"]["text"] for match in matches]
     context = "\n\n".join(docs)
 
     prompt = f"""
@@ -77,26 +96,24 @@ def query_kb(kb_name, query, top_k=10):
     Answer:
     """
 
-    answer = query_local_ollama(prompt).strip()
+    answer = query_openai(prompt).strip()
 
-    # Prepare matches with metadata for citation display
-    matches = []
-    for doc, meta, dist in zip(docs, metadatas, distances):
-        matches.append(
-            {"page_content": doc, "metadata": meta, "similarity": round(1 - dist, 3)}
+    # Prepare matches for citation display
+    formatted_matches = []
+    for m in matches:
+        formatted_matches.append(
+            {"page_content": m["metadata"]["text"], "metadata": m["metadata"], "similarity": m["score"]}
         )
 
-    # Return consistent structure
     return {
         "query": query,
         "answer": answer,
-        "matches": matches,
-        "context_used": matches,  # ✅ ADD THIS LINE
+        "matches": formatted_matches,
+        "context_used": formatted_matches,
     }
 
 
 rag_bp = Blueprint("rag_bp", __name__)
-
 
 @rag_bp.route("/query", methods=["POST"])
 def query():
@@ -111,7 +128,6 @@ def query():
     try:
         results = query_kb(kb_name, query_text, top_k=top_k)
 
-        # Extract citations from match metadata
         citations = []
         for m in results.get("matches", []):
             meta = m.get("metadata", {})
@@ -119,83 +135,14 @@ def query():
             citations.append(src)
 
         return (
-            jsonify(
-                {
-                    "answer": results.get("answer", "No answer generated"),
-                    "matches": results.get("matches", []),
-                    "citations": citations,
-                }
-            ),
+            jsonify({
+                "answer": results.get("answer", "No answer generated"),
+                "matches": results.get("matches", []),
+                "citations": citations,
+            }),
             200,
         )
 
     except Exception as e:
         current_app.logger.exception("Error in /query")
         return jsonify({"error": str(e)}), 500
-
-
-@rag_bp.route("/get_embeddings/<kb_name>", methods=["GET"])
-def get_embeddings(kb_name):
-    """
-    Debug endpoint to fetch stored embeddings for a KB.
-    """
-    try:
-        import chromadb
-        from chromadb.config import Settings
-
-        client = chromadb.PersistentClient(path="./db/chroma")
-        collection = client.get_collection(kb_name)
-
-        # Fetch a few items to inspect (with embeddings)
-        items = collection.get(limit=3, include=["embeddings"])
-        return (
-            jsonify(
-                {
-                    "ids": items["ids"],
-                    "metadatas": items["metadatas"],
-                    "documents": items["documents"],
-                    "embeddings": items["embeddings"],
-                }
-            ),
-            200,
-        )
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
-# @rag_bp.route("/api/ragChat", methods=["POST"])
-# def rag_chat():
-#     data = request.get_json() or {}
-#     query_text = data.get("query")
-#     kb_name = data.get("kb_name")
-
-#     if not query_text or not kb_name:
-#         return jsonify({"error": "query and kb_name are required"}), 400
-
-#     try:
-#         # Call your RAG function (must return context/docs)
-#         result = query_kb(kb_name, query_text, top_k=4)
-
-#         # Extract model output and context
-#         answer = result.get("answer") or result.get("output_text") or ""
-#         citations = result.get("context_used") or result.get("source_documents") or []
-
-#         # Optional: convert citations to readable text
-#         formatted_citations = []
-#         for doc in citations:
-#             if isinstance(doc, dict):
-#                 formatted_citations.append(doc.get("page_content", str(doc)))
-#             elif hasattr(doc, "page_content"):
-#                 formatted_citations.append(doc.page_content)
-#             else:
-#                 formatted_citations.append(str(doc))
-#         print("Formatted Citations:", formatted_citations)
-#         # ✅ Return both text and citations
-#         return jsonify({
-#             "role": "bot",
-#             "text": answer,
-#             "citations": formatted_citations
-#         }), 200
-
-#     except Exception as e:
-#         return jsonify({"error": str(e)}), 500
